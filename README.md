@@ -1,6 +1,6 @@
 # repo-gates
 
-repo-gates is the shared pull request gate for timsonner repositories. A caller workflow checks out a pinned revision of this repo and runs `scripts/house-rules.py`. The script reads the pull request title, body, commits, and diff. It writes a markdown table to the job summary and exits 1 when any check fails.
+repo-gates is the shared pull request gate for timsonner repositories. A caller workflow checks out a pinned revision of this repo and runs `scripts/house-rules.py`. The script reads the pull request title, body, commits, and diff. It writes a markdown table to the job summary and exits 1 when any check fails. A non-zero exit also prints each failing check id, name, commit SHA or line, and reason to stderr, including when the table goes to the job summary.
 
 Pull requests in this repo are not graded by the code in the pull request head. `.github/workflows/trusted-gate.yml` runs on `pull_request_target` and executes only the scripts from the commit named in `.github/trusted-gates.json`.
 
@@ -9,15 +9,29 @@ Pull requests in this repo are not graded by the code in the pull request head. 
 | Check | Name | Result when it fires |
 | --- | --- | --- |
 | 2 | Author and committer identity | FAIL in owner and list mode. any passes. WARN when .github/repo-gates.json changes |
-| 3 | Em dash in title, body, and commits; em dash on an added markdown line | FAIL, and WARN for markdown |
+| 3 | Em dash in title, body, commits, and added code lines; em dash on an added markdown line | FAIL, and WARN for markdown |
 | 4 | Pull request body content and changed-file scope | FAIL, scope follows scope_mode |
 | 5 | Evidence Head pin | FAIL |
 | 6 | Workflow edits require risk high | FAIL |
 | 7 | New comments, including a trailing comment on an added line | WARN, or FAIL when comments_mode is fail |
 | 8 | Model pins | dropped |
 | 9 | Token shapes and non-noreply emails | WARN |
+| 10 | Sign-off token or cat emoji U+1F63D in title, body, commits, or added lines | FAIL |
+| 11 | Hardware claims section, and the UNVERIFIED token in a commit message | FAIL |
+| 12 | User audio default commands when user_defaults_guard is true | FAIL |
+| 13 | C0 control character in a commit message | FAIL |
 
 Checks 1 and 8 are not implemented. The summary has no row 1 or row 8.
+
+Code lines for check 3 are the manifest comment extensions plus .yml, .yaml, .json, and .toml. An added markdown line stays a warning.
+
+Check 10 builds its patterns from manifest parts, the same way check 9 builds token shapes, so the checker source does not contain the token.
+
+Check 11 reads an optional Hardware claims section. Every non-empty line must be a MEASURED line whose command is in backticks, or an UNVERIFIED line. A commit message that contains the token UNVERIFIED fails. A body with no Hardware claims section passes check 11, and check 4 does not require the section.
+
+Check 12 runs only when the base repo-gates config sets user_defaults_guard to true. The default is false. Paths under tests or fixtures are skipped.
+
+Check 13 reads each commit message as one record. NUL separates that record from the next commit. A commit message that contains a C0 control character other than tab or newline fails, and the reason names that commit.
 
 ## Repos with other contributors
 
@@ -41,6 +55,8 @@ The owner identity stays allowed in `owner` and `list` mode. It is Tim Sonner <6
 ```
 
 Unknown keys or bad values fail check 2. The checker keeps owner mode when it cannot parse the file.
+
+`user_defaults_guard` is a boolean and defaults to false when the key is missing. A value that is not a boolean fails check 2. The gate reads it from the base config only, the same as the other keys. When it is true, an added line outside tests and fixtures paths fails if it changes the user audio default.
 
 Upstream repos Tim does not own do not run these gates. Contributions there follow each project's own guidelines.
 

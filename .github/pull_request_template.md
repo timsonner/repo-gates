@@ -16,6 +16,9 @@ Head: <full SHA>
 - Risks:
 - Rollback:
 
+## Hardware claims
+- MEASURED: `uname -a`
+
 ## Self-check (pr-review-gate)
 - [ ] Fail-on-old proof
 - [ ] Raw timing tries kept (if timing work)

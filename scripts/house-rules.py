@@ -21,7 +21,15 @@ DISPATCH = {
     6: "check_risk_tier",
     7: "check_comments",
     9: "check_secrets",
+    10: "check_signoff",
+    11: "check_hardware_claims",
+    12: "check_user_defaults",
+    13: "check_control_chars",
 }
+
+CODE_EM_DASH_EXTRA = {".yml", ".yaml", ".json", ".toml"}
+HARDWARE_LINE = re.compile(r"^- (MEASURED: .*`[^`]+`.*|UNVERIFIED: .+)$")
+UNVERIFIED_TOKEN = re.compile(r"\bUNVERIFIED\b")
 
 PLAN_FIELDS = ("Goal", "Scope (paths)", "Success criteria", "Risk")
 KNOWN_FIELDS = {
@@ -61,10 +69,11 @@ def skipped(check_id):
 
 
 class Finding:
-    def __init__(self, check, level, reason):
+    def __init__(self, check, level, reason, where=""):
         self.check = check
         self.level = level
         self.reason = reason
+        self.where = where
 
 
 class Ctx:
@@ -115,13 +124,13 @@ def allowed_identity_set(ctx):
     return found
 
 
-CONFIG_KEYS = {"authors_mode", "allowed_authors"}
+CONFIG_KEYS = {"authors_mode", "allowed_authors", "user_defaults_guard"}
 AUTHORS_MODES = {"owner", "list", "any"}
 CONFIG_FILE = ".github/repo-gates.json"
 
 
 def empty_repo_config():
-    return {"authors_mode": "owner", "allowed_authors": [], "error": ""}
+    return {"authors_mode": "owner", "allowed_authors": [], "user_defaults_guard": False, "error": ""}
 
 
 def parse_repo_config(text):
@@ -143,6 +152,7 @@ def parse_repo_config(text):
         problems.append("unknown repo-gates config key: " + ", ".join(unknown))
     mode = data.get("authors_mode", "owner")
     authors = []
+    guard = False
     if not isinstance(mode, str) or mode not in AUTHORS_MODES:
         label = mode if isinstance(mode, str) and mode else ""
         problems.append("bad authors_mode: " + (label or "invalid"))
@@ -153,11 +163,17 @@ def parse_repo_config(text):
             problems.append("bad allowed_authors")
         else:
             authors = [item.strip() for item in raw]
+    if "user_defaults_guard" in data:
+        raw_guard = data.get("user_defaults_guard")
+        if not isinstance(raw_guard, bool):
+            problems.append("bad user_defaults_guard")
+        else:
+            guard = raw_guard
     if problems:
         failed = empty_repo_config()
         failed["error"] = "; ".join(problems)
         return failed
-    return {"authors_mode": mode, "allowed_authors": authors, "error": ""}
+    return {"authors_mode": mode, "allowed_authors": authors, "user_defaults_guard": guard, "error": ""}
 
 
 def load_repo_config_path(path):
@@ -338,7 +354,7 @@ def check_identity(ctx):
     error = config.get("error") or ""
     mode = config.get("authors_mode") or "owner"
     if error:
-        found.append(Finding(2, level, error))
+        found.append(Finding(2, level, error, "config"))
         mode = "owner"
     if mode != "any":
         allowed = allowed_identity_set(ctx)
@@ -350,11 +366,32 @@ def check_identity(ctx):
             committer = commit.get("committer_name", "") + " <" + commit.get("committer_email", "") + ">"
             sha = commit.get("sha", "")
             if author not in allowed:
-                found.append(Finding(2, level, "author " + author + " on " + sha))
+                found.append(Finding(2, level, "author " + author + " on " + sha, sha))
             if committer not in allowed:
-                found.append(Finding(2, level, "committer " + committer + " on " + sha))
+                if is_merge_commit(commit) and github_web_committer(commit):
+                    found.append(Finding(2, level, "merge commit " + sha + " committed by " + committer + "; rebase instead of merging the base in", sha))
+                else:
+                    found.append(Finding(2, level, "committer " + committer + " on " + sha, sha))
     if config_changed(ctx):
         found.append(Finding(2, "WARN", "repo-gates config changed"))
+    return found
+
+
+def is_merge_commit(commit):
+    parents = commit.get("parents") or []
+    return len(parents) >= 2
+
+
+def github_web_committer(commit):
+    return commit.get("committer_name") == "GitHub" and commit.get("committer_email") == "noreply@" + "github.com"
+
+
+def code_em_dash_suffixes(manifest):
+    found = set()
+    for item in manifest.get("comment_extensions", []):
+        found.add(str(item).lower())
+    found.update(CODE_EM_DASH_EXTRA)
+    found.discard(".md")
     return found
 
 
@@ -365,18 +402,26 @@ def check_em_dash(ctx):
     md_level = check_meta(ctx, 3).get("md_added_severity", "WARN")
     found = []
     if EM in ctx.title:
-        found.append(Finding(3, level, "em dash in title"))
+        found.append(Finding(3, level, "em dash in title", "title"))
     if EM in ctx.body:
-        found.append(Finding(3, level, "em dash in body"))
+        found.append(Finding(3, level, "em dash in body", "body"))
     for commit in ctx.commits:
         if EM in commit.get("message", ""):
-            found.append(Finding(3, level, "em dash in commit " + commit.get("sha", "")))
-    if str(md_level).lower() == "off":
-        return found
+            sha = commit.get("sha", "")
+            found.append(Finding(3, level, "em dash in commit " + sha, sha))
+    suffixes = code_em_dash_suffixes(ctx.manifest)
+    scan_md = str(md_level).lower() != "off"
     for line in ctx.added:
+        text = line.get("text", "")
+        if EM not in text:
+            continue
         path = line.get("path", "")
-        if path.endswith(".md") and EM in line.get("text", ""):
-            found.append(Finding(3, md_level, "em dash in added markdown " + path))
+        where = path + ":" + str(line.get("line_no") or 0)
+        suffix = Path(path).suffix.lower()
+        if suffix in suffixes:
+            found.append(Finding(3, level, "em dash in added code " + where, where))
+        elif scan_md and path.endswith(".md"):
+            found.append(Finding(3, md_level, "em dash in added markdown " + path, where))
     return found
 
 
@@ -387,51 +432,51 @@ def check_pr_body(ctx):
     found = []
     plan = section_text(ctx.body, "Plan")
     if plan is None:
-        found.append(Finding(4, level, "missing Plan section"))
+        found.append(Finding(4, level, "missing Plan section", "body"))
     else:
         fields = parse_fields(plan)
         for name in PLAN_FIELDS:
             value = fields.get(name)
             if name == "Risk":
                 if is_placeholder(value, name, ctx.manifest) or value not in ctx.manifest.get("risk_ranks", {}):
-                    found.append(Finding(4, level, "Risk is missing or not a single tier"))
+                    found.append(Finding(4, level, "Risk is missing or not a single tier", "body"))
                 continue
             if is_placeholder(value, name, ctx.manifest):
-                found.append(Finding(4, level, name + " is missing"))
+                found.append(Finding(4, level, name + " is missing", "body"))
         patterns = scope_patterns(ctx.body)
         mode = (ctx.scope_mode or "warn").lower()
         scope_level = "FAIL" if mode == "fail" else "WARN"
         outside = [path for path in ctx.files if not path_in_scope(path, patterns)]
         if outside:
-            found.append(Finding(4, scope_level, "outside scope: " + ", ".join(outside)))
+            found.append(Finding(4, scope_level, "outside scope: " + ", ".join(outside), "body"))
     evidence = section_text(ctx.body, "Evidence")
     if evidence is None:
-        found.append(Finding(4, level, "missing Evidence section"))
+        found.append(Finding(4, level, "missing Evidence section", "body"))
     else:
         if not evidence_head(ctx.body, ctx.manifest):
-            found.append(Finding(4, level, "Evidence Head is not a full sha"))
+            found.append(Finding(4, level, "Evidence Head is not a full sha", "body"))
         has_exit = re.search(r"exit\s*=\s*\d+|exit\s+\d+|\(\d+\)", evidence) is not None
         has_run = re.search(r"https://github\.com/\S+/actions/runs/\d+", evidence) is not None
         if not has_exit and not has_run:
-            found.append(Finding(4, level, "Evidence has no command exit code or workflow run"))
+            found.append(Finding(4, level, "Evidence has no command exit code or workflow run", "body"))
     risk = risk_value(ctx.body, ctx.manifest)
     limit = int(ctx.manifest["limits"]["max_risk_rank_without_rollback"])
     rank = ctx.manifest.get("risk_ranks", {}).get(risk, 0)
     if rank > limit:
         rollback = rollback_text(ctx.body)
         if is_placeholder(rollback, "Rollback", ctx.manifest):
-            found.append(Finding(4, level, "Rollback is missing for risk " + risk))
+            found.append(Finding(4, level, "Rollback is missing for risk " + risk, "body"))
     labels = self_check_hits(ctx.body, ctx.manifest)
     if section_text(ctx.body, "Self-check (pr-review-gate)") is None:
-        found.append(Finding(4, level, "missing Self-check section"))
+        found.append(Finding(4, level, "missing Self-check section", "body"))
     else:
         for label, matched in labels:
             if not matched:
-                found.append(Finding(4, level, "unticked self-check: " + label))
+                found.append(Finding(4, level, "unticked self-check: " + label, "body"))
         need = int(ctx.manifest["limits"]["min_self_check_boxes"])
         ticked = len([item for item in labels if item[1]])
         if ticked < need and len(labels) < need:
-            found.append(Finding(4, level, "self-check box count under limit"))
+            found.append(Finding(4, level, "self-check box count under limit", "body"))
     return found
 
 
@@ -441,9 +486,9 @@ def check_head_pin(ctx):
     level = severity(ctx, 5)
     pinned = evidence_head(ctx.body, ctx.manifest)
     if not ctx.head_sha:
-        return [Finding(5, level, "HEAD_SHA is missing")]
+        return [Finding(5, level, "HEAD_SHA is missing", "head")]
     if pinned.lower() != ctx.head_sha.lower():
-        return [Finding(5, level, "Head " + (pinned or "missing") + " != " + ctx.head_sha)]
+        return [Finding(5, level, "Head " + (pinned or "missing") + " != " + ctx.head_sha, ctx.head_sha)]
     return []
 
 
@@ -456,7 +501,7 @@ def check_risk_tier(ctx):
         return []
     risk = risk_value(ctx.body, ctx.manifest)
     if risk != "high":
-        return [Finding(6, level, "workflow change requires Risk high, got " + (risk or "missing"))]
+        return [Finding(6, level, "workflow change requires Risk high, got " + (risk or "missing"), ", ".join(workflows))]
     return []
 
 
@@ -614,7 +659,7 @@ def check_comments(ctx):
         line_no = int(line.get("line_no") or 0)
         if comment_allowed(comment.lstrip(), line_no, allow):
             continue
-        found.append(Finding(7, level, "comment in " + path + ":" + str(line_no)))
+        found.append(Finding(7, level, "comment in " + path + ":" + str(line_no), path + ":" + str(line_no)))
     return found
 
 
@@ -630,12 +675,138 @@ def check_secrets(ctx):
         path = line.get("path", "")
         for shape in shapes:
             if shape.search(text):
-                found.append(Finding(9, level, "token shape in " + path))
+                found.append(Finding(9, level, "token shape in " + path, path + ":" + str(line.get("line_no") or 0)))
                 break
         for match in email.finditer(text):
             if not match.group(0).endswith("@users.noreply.github.com"):
-                found.append(Finding(9, level, "email in " + path))
+                found.append(Finding(9, level, "email in " + path, path + ":" + str(line.get("line_no") or 0)))
                 break
+    return found
+
+
+def compile_signoff(manifest):
+    compiled = []
+    for item in manifest.get("signoff_shapes", []):
+        if item.get("codepoint"):
+            compiled.append(re.compile(re.escape(chr(int(str(item["codepoint"]), 16)))))
+        else:
+            compiled.append(re.compile("".join(item["regex_parts"])))
+    return compiled
+
+
+def signoff_sample(item):
+    if item.get("codepoint"):
+        return chr(int(str(item["codepoint"]), 16))
+    return "".join(item.get("sample_parts") or [])
+
+
+def signoff_hit(text, patterns):
+    for pattern in patterns:
+        if pattern.search(text or ""):
+            return True
+    return False
+
+
+def check_signoff(ctx):
+    if gate(ctx, 10):
+        return []
+    level = severity(ctx, 10)
+    patterns = compile_signoff(ctx.manifest)
+    found = []
+    if signoff_hit(ctx.title, patterns):
+        found.append(Finding(10, level, "sign-off in title", "title"))
+    if signoff_hit(ctx.body, patterns):
+        found.append(Finding(10, level, "sign-off in body", "body"))
+    for commit in ctx.commits:
+        if signoff_hit(commit.get("message", ""), patterns):
+            sha = commit.get("sha", "")
+            found.append(Finding(10, level, "sign-off in commit " + sha, sha))
+    for line in ctx.added:
+        if signoff_hit(line.get("text", ""), patterns):
+            path = line.get("path", "")
+            where = path + ":" + str(line.get("line_no") or 0)
+            found.append(Finding(10, level, "sign-off in " + where, where))
+    return found
+
+
+def check_hardware_claims(ctx):
+    if gate(ctx, 11):
+        return []
+    level = severity(ctx, 11)
+    found = []
+    section = section_text(ctx.body, "Hardware claims")
+    if section is not None:
+        for index, line in enumerate(section.splitlines(), 1):
+            if not line.strip():
+                continue
+            if HARDWARE_LINE.match(line):
+                continue
+            found.append(Finding(11, level, "hardware claim line " + str(index) + " is not MEASURED or UNVERIFIED", "body:" + str(index)))
+    for commit in ctx.commits:
+        if UNVERIFIED_TOKEN.search(commit.get("message", "") or ""):
+            sha = commit.get("sha", "")
+            found.append(Finding(11, level, "UNVERIFIED in commit " + sha, sha))
+    return found
+
+
+def user_default_hit(text, manifest):
+    for item in manifest.get("user_default_patterns", []):
+        if re.search("".join(item["regex_parts"]), text or "") is None:
+            continue
+        groups = item.get("also_any") or []
+        if not groups:
+            return True
+        if any(re.search("".join(parts), text or "") is not None for parts in groups):
+            return True
+    return False
+
+
+def defaults_path_skipped(path):
+    norm = (path or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    parts = [part for part in norm.split("/") if part]
+    return "tests" in parts or "fixtures" in parts
+
+
+def control_character(text):
+    for char in text or "":
+        code = ord(char)
+        if code < 32 and code not in (9, 10):
+            return code
+    return None
+
+
+def check_control_chars(ctx):
+    if gate(ctx, 13):
+        return []
+    level = severity(ctx, 13)
+    found = []
+    for commit in ctx.commits:
+        code = control_character(commit.get("message", ""))
+        if code is None:
+            continue
+        sha = commit.get("sha", "")
+        found.append(Finding(13, level, "control character U+" + format(code, "04X") + " in commit " + sha, sha))
+    return found
+
+
+def check_user_defaults(ctx):
+    if gate(ctx, 12):
+        return []
+    config = ctx.repo_config if isinstance(ctx.repo_config, dict) else empty_repo_config()
+    if not config.get("user_defaults_guard"):
+        return []
+    level = severity(ctx, 12)
+    found = []
+    for line in ctx.added:
+        path = line.get("path", "")
+        if defaults_path_skipped(path):
+            continue
+        if not user_default_hit(line.get("text", ""), ctx.manifest):
+            continue
+        where = path + ":" + str(line.get("line_no") or 0)
+        found.append(Finding(12, level, "user default in " + where, where))
     return found
 
 
@@ -676,23 +847,33 @@ def git_text(args):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def git_raw(args):
+    proc = subprocess.run(["git", *args], capture_output=True)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
 def parse_commits(raw):
     commits = []
-    for record in raw.split("\x1e"):
-        record = record.strip("\n")
-        if not record.strip():
-            continue
-        parts = record.split("\x00")
-        if len(parts) < 6:
-            continue
+    if not raw:
+        return commits
+    parts = raw.split("\x00")
+    if parts and parts[-1] == "":
+        parts.pop()
+    if not parts:
+        return commits
+    if len(parts) % 7 != 0:
+        raise RuntimeError("git log record is incomplete")
+    for index in range(0, len(parts), 7):
+        sha, author_name, author_email, committer_name, committer_email, parent_field, message = parts[index:index + 7]
         commits.append(
             {
-                "sha": parts[0],
-                "author_name": parts[1],
-                "author_email": parts[2],
-                "committer_name": parts[3],
-                "committer_email": parts[4],
-                "message": parts[5],
+                "sha": sha,
+                "author_name": author_name,
+                "author_email": author_email,
+                "committer_name": committer_name,
+                "committer_email": committer_email,
+                "message": message,
+                "parents": [item for item in parent_field.split() if item],
             }
         )
     return commits
@@ -736,9 +917,10 @@ def parse_added(diff):
 
 
 def load_git(base, head):
-    code, log_text, err = git_text(["log", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x1e", base + ".." + head])
+    code, log_bytes, err = git_raw(["log", "-z", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%P%x00%B", base + ".." + head])
     if code != 0:
-        raise RuntimeError(err.strip() or "git log failed")
+        raise RuntimeError(err.decode("utf-8", errors="replace").strip() or "git log failed")
+    log_text = log_bytes.decode("utf-8", errors="surrogateescape")
     code, names, err = git_text(["diff", "--name-only", base + "..." + head])
     if code != 0:
         raise RuntimeError(err.strip() or "git diff names failed")
@@ -770,6 +952,20 @@ def build_ctx_from_env(manifest):
     )
 
 
+def check_names(manifest):
+    return {item["id"]: item.get("name", "") for item in manifest["checks"]}
+
+
+def write_failures(findings, manifest):
+    names = check_names(manifest)
+    for item in findings:
+        if item.level != "FAIL":
+            continue
+        where = item.where or "-"
+        reason = item.reason.replace("\n", " ")
+        sys.stderr.write("check " + str(item.check) + " " + names.get(item.check, "") + " " + where + " " + reason + "\n")
+
+
 def main():
     if refuse_disable():
         sys.stderr.write("HOUSE_RULES_DISABLE is refused\n")
@@ -778,14 +974,19 @@ def main():
     try:
         ctx = build_ctx_from_env(manifest)
     except RuntimeError as exc:
-        text = "Risk tier: missing\n\n| Check | Result | Reason |\n| --- | --- | --- |\n| 4 | FAIL | " + str(exc).replace("|", "/") + " |\n"
+        reason = str(exc).replace("|", "/").replace("\n", " ")
+        text = "Risk tier: missing\n\n| Check | Result | Reason |\n| --- | --- | --- |\n| 4 | FAIL | " + reason + " |\n"
+        sys.stderr.write("check 4 pr_body - " + reason + "\n")
         write_summary(text)
         return 1
     findings = run_checks(ctx)
     risk = risk_value(ctx.body, manifest)
     text = render(findings, manifest, risk)
+    failed = [item for item in findings if item.level == "FAIL"]
+    if failed:
+        write_failures(failed, manifest)
     write_summary(text)
-    if any(item.level == "FAIL" for item in findings):
+    if failed:
         return 1
     return 0
 
