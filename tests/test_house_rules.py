@@ -2,6 +2,7 @@
 import ast
 import copy
 import importlib.util
+import io
 import json
 import os
 import re
@@ -65,6 +66,8 @@ def apply_mutations(data):
         elif name == "user-default-line":
             mutated["added"] = [{"path": "src/setup.sh", "line_no": 2, "text": "wpctl" + " set-default" + " @DEFAULT_SINK@"}]
             mutated["files"] = ["src/setup.sh"]
+        elif name == "control-separator":
+            mutated["commits"][0]["message"] = "subject" + chr(0x1E) + "u" + "W" + "u" + "\n" + "UNVERIFIED"
     return mutated
 
 
@@ -480,15 +483,19 @@ class TestC2(FixtureCase):
         parent_a = "b" * 40
         parent_b = "c" * 40
         message = "Merge branch 'main' into feature"
-        raw = "\x00".join([sha, "Tim Sonner", EMAIL, "GitHub", "noreply@" + "github.com", parent_a + " " + parent_b, message]) + "\x1e"
+        raw = "\x00".join([sha, "Tim Sonner", EMAIL, "GitHub", "noreply@" + "github.com", parent_a + " " + parent_b, message]) + "\x00"
         commits = module.parse_commits(raw)
         self.assertEqual(commits[0]["parents"], [parent_a, parent_b])
         self.assertEqual(commits[0]["message"], message)
         self.assertTrue(module.is_merge_commit(commits[0]))
-        single = "\x00".join([sha, "Tim Sonner", EMAIL, "Tim Sonner", EMAIL, parent_a, "edit"]) + "\x1e"
+        single = "\x00".join([sha, "Tim Sonner", EMAIL, "Tim Sonner", EMAIL, parent_a, "edit"]) + "\x00"
         parsed = module.parse_commits(single)
         self.assertEqual(parsed[0]["parents"], [parent_a])
         self.assertFalse(module.is_merge_commit(parsed[0]))
+        hidden = "subject" + chr(0x1E) + "kept"
+        whole = "\x00".join([sha, "Tim Sonner", EMAIL, "Tim Sonner", EMAIL, parent_a, hidden]) + "\x00"
+        parsed_hidden = module.parse_commits(whole)
+        self.assertEqual(parsed_hidden[0]["message"], hidden)
 
     def test_c2_merge_prints_on_stderr(self):
         module = load_house()
@@ -532,7 +539,7 @@ class TestC2(FixtureCase):
             table = summary.read_text(encoding="utf-8")
             self.assertIn("| 2 | FAIL |", table)
             self.assertIn(head, table)
-            for check_id in (3, 4, 5, 6, 7, 9, 10, 11, 12):
+            for check_id in (3, 4, 5, 6, 7, 9, 10, 11, 12, 13):
                 self.assertIn("| " + str(check_id) + " | PASS |", table, table)
 
 
@@ -817,9 +824,38 @@ class TestC9(FixtureCase):
         self.check("check9_email.json", 9)
 
 
+def record_separator_findings():
+    module = load_house()
+    word = "u" + "W" + "u"
+    hidden = word + "\n" + "UNVERIFIED"
+    message = "subject" + chr(0x1E) + hidden
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = init_repo(tmp)
+        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        base = commit_as(repo, "Tim Sonner", EMAIL, "init")
+        (repo / "README.md").write_text("hello\nmore\n", encoding="utf-8")
+        head = commit_as(repo, "Tim Sonner", EMAIL, message)
+        previous = os.getcwd()
+        os.chdir(repo)
+        try:
+            commits, files, added = module.load_git(base, head)
+        finally:
+            os.chdir(previous)
+        body = pr_body(module, head).replace("- Scope (paths): README.md, .github", "- Scope (paths): README.md")
+        ctx = module.Ctx(module.load_manifest(), "Edit readme", body, commits, files, added, head, "fail", "warn", "")
+        findings = module.run_checks(ctx)
+    return module, findings, head, commits, hidden
+
+
 class TestC10(FixtureCase):
     def test_c10_good(self):
         self.check("good_pr.json", 10)
+
+    def test_c10_record_separator(self):
+        module, findings, head, commits, hidden = record_separator_findings()
+        self.assertIn("subject" + chr(0x1E) + hidden, commits[0]["message"])
+        self.assertEqual(module.worst(findings, 10), "FAIL")
+        self.assertIn(head, " ".join(reasons(findings, 10)))
 
     def test_c10_signoff(self):
         data = load_fixture("check10_signoff.json")
@@ -894,6 +930,12 @@ class TestC11(FixtureCase):
     def test_c11_good(self):
         self.check("good_pr.json", 11)
 
+    def test_c11_record_separator(self):
+        module, findings, head, commits, hidden = record_separator_findings()
+        self.assertIn("UNVERIFIED", commits[0]["message"])
+        self.assertEqual(module.worst(findings, 11), "FAIL")
+        self.assertIn(head, " ".join(reasons(findings, 11)))
+
     def test_c11_hardware(self):
         data = load_fixture("check11_hardware.json")
         module, findings = evaluate(data)
@@ -944,6 +986,85 @@ class TestC11(FixtureCase):
         data["commits"][0]["message"] = token + "_NOTE"
         _, findings = evaluate(data)
         self.assertEqual(module.worst(findings, 11), "PASS")
+
+
+class TestC13(FixtureCase):
+    def test_c13_good(self):
+        self.check("good_pr.json", 13)
+
+    def test_c13_controls(self):
+        data = load_fixture("check13_controls.json")
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 13), data["expect"]["13"])
+        sha = data["commits"][0]["sha"]
+        self.assertIn(sha, " ".join(reasons(findings, 13)))
+        self.assertIn("U+001E", " ".join(reasons(findings, 13)))
+        self.assertEqual(module.worst(findings, 10), "FAIL")
+        self.assertEqual(module.worst(findings, 11), "FAIL")
+
+    def test_c13_record_separator(self):
+        module, findings, head, commits, hidden = record_separator_findings()
+        self.assertIn("subject" + chr(0x1E) + hidden, commits[0]["message"])
+        self.assertEqual(module.worst(findings, 13), "FAIL")
+        self.assertEqual(module.worst(findings, 10), "FAIL")
+        self.assertEqual(module.worst(findings, 11), "FAIL")
+        text = " ".join(reasons(findings, 13))
+        self.assertIn(head, text)
+        self.assertIn("U+001E", text)
+        buffer = io.StringIO()
+        stderr = sys.stderr
+        sys.stderr = buffer
+        try:
+            module.write_failures(findings, module.load_manifest())
+        finally:
+            sys.stderr = stderr
+        printed = buffer.getvalue()
+        self.assertIn("check 13 control_chars " + head, printed)
+        self.assertIn("U+001E", printed)
+        self.assertIn("check 10 signoff " + head, printed)
+        self.assertIn("check 11 hardware_claims " + head, printed)
+
+    def test_c13_tab_and_newline_pass(self):
+        data = load_fixture("good_pr.json")
+        data["commits"][0]["message"] = "subject\n\tkept\n"
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 13), "PASS")
+
+    def test_c13_other_controls_fail(self):
+        module = load_house()
+        sha = load_fixture("good_pr.json")["commits"][0]["sha"]
+        for code in range(32):
+            if code in (9, 10):
+                continue
+            data = load_fixture("good_pr.json")
+            data["commits"][0]["message"] = "subject" + chr(code) + "tail"
+            _, findings = evaluate(data)
+            self.assertEqual(module.worst(findings, 13), "FAIL", code)
+            text = " ".join(reasons(findings, 13))
+            self.assertIn("U+" + format(code, "04X"), text)
+            self.assertIn(sha, text)
+
+    def test_c13_carriage_return_from_git(self):
+        module = load_house()
+        message = "subject" + chr(0x0D) + "stay"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo(tmp)
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            base = commit_as(repo, "Tim Sonner", EMAIL, "init")
+            (repo / "README.md").write_text("hello\nmore\n", encoding="utf-8")
+            head = commit_as(repo, "Tim Sonner", EMAIL, message)
+            previous = os.getcwd()
+            os.chdir(repo)
+            try:
+                commits, files, added = module.load_git(base, head)
+            finally:
+                os.chdir(previous)
+        self.assertIn(chr(0x0D), commits[0]["message"])
+        ctx = module.Ctx(module.load_manifest(), "Edit readme", "", commits, files, added, head, "warn", "warn", "")
+        findings = module.run_checks(ctx)
+        self.assertEqual(module.worst(findings, 13), "FAIL")
+        self.assertIn("U+000D", " ".join(reasons(findings, 13)))
+        self.assertIn(head, " ".join(reasons(findings, 13)))
 
 
 class TestC12(FixtureCase):

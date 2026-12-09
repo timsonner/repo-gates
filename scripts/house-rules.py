@@ -24,6 +24,7 @@ DISPATCH = {
     10: "check_signoff",
     11: "check_hardware_claims",
     12: "check_user_defaults",
+    13: "check_control_chars",
 }
 
 CODE_EM_DASH_EXTRA = {".yml", ".yaml", ".json", ".toml"}
@@ -768,6 +769,28 @@ def defaults_path_skipped(path):
     return "tests" in parts or "fixtures" in parts
 
 
+def control_character(text):
+    for char in text or "":
+        code = ord(char)
+        if code < 32 and code not in (9, 10):
+            return code
+    return None
+
+
+def check_control_chars(ctx):
+    if gate(ctx, 13):
+        return []
+    level = severity(ctx, 13)
+    found = []
+    for commit in ctx.commits:
+        code = control_character(commit.get("message", ""))
+        if code is None:
+            continue
+        sha = commit.get("sha", "")
+        found.append(Finding(13, level, "control character U+" + format(code, "04X") + " in commit " + sha, sha))
+    return found
+
+
 def check_user_defaults(ctx):
     if gate(ctx, 12):
         return []
@@ -824,28 +847,31 @@ def git_text(args):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def git_raw(args):
+    proc = subprocess.run(["git", *args], capture_output=True)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
 def parse_commits(raw):
     commits = []
-    for record in raw.split("\x1e"):
-        record = record.strip("\n")
-        if not record.strip():
-            continue
-        parts = record.split("\x00")
-        if len(parts) < 6:
-            continue
-        if len(parts) >= 7:
-            parent_field = parts[5]
-            message = parts[6]
-        else:
-            parent_field = ""
-            message = parts[5]
+    if not raw:
+        return commits
+    parts = raw.split("\x00")
+    if parts and parts[-1] == "":
+        parts.pop()
+    if not parts:
+        return commits
+    if len(parts) % 7 != 0:
+        raise RuntimeError("git log record is incomplete")
+    for index in range(0, len(parts), 7):
+        sha, author_name, author_email, committer_name, committer_email, parent_field, message = parts[index:index + 7]
         commits.append(
             {
-                "sha": parts[0],
-                "author_name": parts[1],
-                "author_email": parts[2],
-                "committer_name": parts[3],
-                "committer_email": parts[4],
+                "sha": sha,
+                "author_name": author_name,
+                "author_email": author_email,
+                "committer_name": committer_name,
+                "committer_email": committer_email,
                 "message": message,
                 "parents": [item for item in parent_field.split() if item],
             }
@@ -891,9 +917,10 @@ def parse_added(diff):
 
 
 def load_git(base, head):
-    code, log_text, err = git_text(["log", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%P%x00%B%x1e", base + ".." + head])
+    code, log_bytes, err = git_raw(["log", "-z", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%P%x00%B", base + ".." + head])
     if code != 0:
-        raise RuntimeError(err.strip() or "git log failed")
+        raise RuntimeError(err.decode("utf-8", errors="replace").strip() or "git log failed")
+    log_text = log_bytes.decode("utf-8", errors="surrogateescape")
     code, names, err = git_text(["diff", "--name-only", base + "..." + head])
     if code != 0:
         raise RuntimeError(err.strip() or "git diff names failed")

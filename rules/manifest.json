@@ -9,7 +9,8 @@
     {"id": 9, "name": "secrets", "severity": "WARN"},
     {"id": 10, "name": "signoff", "severity": "FAIL"},
     {"id": 11, "name": "hardware_claims", "severity": "FAIL"},
-    {"id": 12, "name": "user_defaults", "severity": "FAIL"}
+    {"id": 12, "name": "user_defaults", "severity": "FAIL"},
+    {"id": 13, "name": "control_chars", "severity": "FAIL"}
   ],
   "defaults": {
     "scope_mode": "warn",

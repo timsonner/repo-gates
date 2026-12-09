@@ -19,6 +19,7 @@ Pull requests in this repo are not graded by the code in the pull request head. 
 | 10 | Sign-off token or cat emoji U+1F63D in title, body, commits, or added lines | FAIL |
 | 11 | Hardware claims section, and the UNVERIFIED token in a commit message | FAIL |
 | 12 | User audio default commands when user_defaults_guard is true | FAIL |
+| 13 | C0 control character in a commit message | FAIL |
 
 Checks 1 and 8 are not implemented. The summary has no row 1 or row 8.
 
@@ -29,6 +30,8 @@ Check 10 builds its patterns from manifest parts, the same way check 9 builds to
 Check 11 reads an optional Hardware claims section. Every non-empty line must be a MEASURED line whose command is in backticks, or an UNVERIFIED line. A commit message that contains the token UNVERIFIED fails. A body with no Hardware claims section passes check 11, and check 4 does not require the section.
 
 Check 12 runs only when the base repo-gates config sets user_defaults_guard to true. The default is false. Paths under tests or fixtures are skipped.
+
+Check 13 reads each commit message as one record. NUL separates that record from the next commit. A commit message that contains a C0 control character other than tab or newline fails, and the reason names that commit.
 
 ## Repos with other contributors
 
