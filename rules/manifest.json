@@ -6,7 +6,10 @@
     {"id": 5, "name": "head_pin", "severity": "FAIL"},
     {"id": 6, "name": "risk_tier", "severity": "FAIL"},
     {"id": 7, "name": "comments", "severity": "WARN"},
-    {"id": 9, "name": "secrets", "severity": "WARN"}
+    {"id": 9, "name": "secrets", "severity": "WARN"},
+    {"id": 10, "name": "signoff", "severity": "FAIL"},
+    {"id": 11, "name": "hardware_claims", "severity": "FAIL"},
+    {"id": 12, "name": "user_defaults", "severity": "FAIL"}
   ],
   "defaults": {
     "scope_mode": "warn",
@@ -40,6 +43,28 @@
     {
       "regex_parts": ["-----BEGIN ", "[A-Z ]*", "PRIVATE", " KEY-----"],
       "sample_parts": ["-----BEGIN ", "RSA ", "PRIVATE", " KEY-----"]
+    }
+  ],
+  "signoff_shapes": [
+    {
+      "regex_parts": ["(?i)\\b", "u", "W", "u", "\\b"],
+      "sample_parts": ["u", "W", "u"]
+    },
+    {
+      "codepoint": "1F63D"
+    }
+  ],
+  "user_default_patterns": [
+    {"regex_parts": ["(?<![A-Za-z0-9_])", "default", "\\.", "audio", "(?![A-Za-z0-9_])"]},
+    {"regex_parts": ["(?<![A-Za-z0-9_])", "wpctl", " set-", "default", "(?![A-Za-z0-9_])"]},
+    {"regex_parts": ["(?<![A-Za-z0-9_])", "pactl", " set-", "default-", "(?:sink|source)", "(?![A-Za-z0-9_])"]},
+    {"regex_parts": ["(?<![A-Za-z0-9_])", "set-", "volume", "(?![A-Za-z0-9_])"]},
+    {
+      "regex_parts": ["(?<![A-Za-z0-9_])", "easyeffects", "(?![A-Za-z0-9_])"],
+      "also_any": [
+        ["(?<![\\w-])", "-l", "(?![\\w-])"],
+        ["--", "load-", "preset"]
+      ]
     }
   ],
   "comment_extensions": [".rs", ".sh", ".py", ".js", ".ts", ".go", ".swift", ".nix"],

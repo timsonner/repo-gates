@@ -51,6 +51,20 @@ def apply_mutations(data):
         elif name == "non-tim-committer":
             mutated["commits"][0]["committer_name"] = "GitHub"
             mutated["commits"][0]["committer_email"] = "noreply@" + "github.com"
+        elif name == "emdash-code":
+            mutated.setdefault("added", []).append({"path": "src/main.rs", "line_no": 4, "text": "let note = \"" + "\u2014" + "\";"})
+            mutated.setdefault("files", []).append("src/main.rs")
+        elif name == "signoff-title":
+            mutated["title"] = mutated.get("title", "") + " " + "u" + "W" + "u"
+        elif name == "github-merge":
+            commit = mutated["commits"][0]
+            commit["committer_name"] = "GitHub"
+            commit["committer_email"] = "noreply@" + "github.com"
+            commit["message"] = "Merge branch 'main' into feature"
+            commit["parents"] = ["b" * 40, "c" * 40]
+        elif name == "user-default-line":
+            mutated["added"] = [{"path": "src/setup.sh", "line_no": 2, "text": "wpctl" + " set-default" + " @DEFAULT_SINK@"}]
+            mutated["files"] = ["src/setup.sh"]
     return mutated
 
 
@@ -289,6 +303,7 @@ class TestC2(FixtureCase):
         )
         self.assertEqual(module.worst(findings, 2), "FAIL")
         self.assertTrue(any("GitHub <" + "noreply@" + "github.com>" in item for item in reasons(findings, 2)))
+        self.assertFalse(any("rebase" in item for item in reasons(findings, 2)))
 
     def test_c2_unknown_key_fails_closed(self):
         module, findings = with_config("check2_author.json", json.dumps({"authors_mode": "any", "extra": True}))
@@ -308,6 +323,8 @@ class TestC2(FixtureCase):
             (json.dumps({"authors_mode": "list", "allowed_authors": [""]}), "bad allowed_authors"),
             (json.dumps({"authors_mode": "list", "allowed_authors": [1]}), "bad allowed_authors"),
             (json.dumps({"authors_mode": True}), "bad authors_mode: invalid"),
+            (json.dumps({"user_defaults_guard": "true"}), "bad user_defaults_guard"),
+            (json.dumps({"user_defaults_guard": 1}), "bad user_defaults_guard"),
         ]
         for text, message in samples:
             module, findings = with_config("good_pr.json", text)
@@ -439,6 +456,85 @@ class TestC2(FixtureCase):
             self.assertIn("| 2 | FAIL |", head_run.stdout, head_run.stdout + head_run.stderr)
             self.assertIn("author Pat Example <pat@users.noreply.github.com>", head_run.stdout)
 
+    def test_c2_user_defaults_guard_is_known(self):
+        module, findings = with_config("good_pr.json", json.dumps({"user_defaults_guard": True}))
+        self.assertEqual(module.worst(findings, 2), "PASS")
+        self.assertEqual(reasons(findings, 2), [])
+        module, findings = with_config("good_pr.json", json.dumps({"authors_mode": "any", "user_defaults_guard": False}))
+        self.assertEqual(module.worst(findings, 2), "PASS")
+        self.assertEqual(reasons(findings, 2), [])
+
+    def test_c2_merge(self):
+        data = load_fixture("check2_merge.json")
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 2), data["expect"]["2"])
+        sha = data["commits"][0]["sha"]
+        text = " ".join(reasons(findings, 2))
+        self.assertIn(sha, text)
+        self.assertIn("rebase instead of merging the base in", text)
+        self.assertIn("GitHub <" + "noreply@" + "github.com>", text)
+
+    def test_c2_parse_commits_keeps_parents(self):
+        module = load_house()
+        sha = "a" * 40
+        parent_a = "b" * 40
+        parent_b = "c" * 40
+        message = "Merge branch 'main' into feature"
+        raw = "\x00".join([sha, "Tim Sonner", EMAIL, "GitHub", "noreply@" + "github.com", parent_a + " " + parent_b, message]) + "\x1e"
+        commits = module.parse_commits(raw)
+        self.assertEqual(commits[0]["parents"], [parent_a, parent_b])
+        self.assertEqual(commits[0]["message"], message)
+        self.assertTrue(module.is_merge_commit(commits[0]))
+        single = "\x00".join([sha, "Tim Sonner", EMAIL, "Tim Sonner", EMAIL, parent_a, "edit"]) + "\x1e"
+        parsed = module.parse_commits(single)
+        self.assertEqual(parsed[0]["parents"], [parent_a])
+        self.assertFalse(module.is_merge_commit(parsed[0]))
+
+    def test_c2_merge_prints_on_stderr(self):
+        module = load_house()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo(tmp)
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            (repo / "notes.txt").write_text("base\n", encoding="utf-8")
+            base = commit_as(repo, "Tim Sonner", EMAIL, "init")
+            subprocess.check_call(["git", "checkout", "-b", "feature"], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (repo / "README.md").write_text("hello\nfeature\n", encoding="utf-8")
+            commit_as(repo, "Tim Sonner", EMAIL, "feature edit")
+            subprocess.check_call(["git", "checkout", "main"], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (repo / "notes.txt").write_text("base\nmain\n", encoding="utf-8")
+            commit_as(repo, "Tim Sonner", EMAIL, "main edit")
+            subprocess.check_call(["git", "checkout", "feature"], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            env = os.environ.copy()
+            env["GIT_AUTHOR_NAME"] = "Tim Sonner"
+            env["GIT_AUTHOR_EMAIL"] = EMAIL
+            env["GIT_COMMITTER_NAME"] = "GitHub"
+            env["GIT_COMMITTER_EMAIL"] = "noreply@" + "github.com"
+            subprocess.check_call(["git", "merge", "--no-ff", "main", "-m", "Merge branch 'main' into feature"], cwd=repo, env=env, stdout=subprocess.DEVNULL)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            listed = subprocess.check_output(["git", "rev-list", "--parents", "-n", "1", "HEAD"], cwd=repo, text=True).strip().split()
+            self.assertEqual(len(listed), 3)
+            body = pr_body(module, head).replace("- Scope (paths): README.md, .github", "- Scope (paths): README.md, notes.txt")
+            summary = Path(repo) / "summary.md"
+            run_env = os.environ.copy()
+            run_env["GITHUB_STEP_SUMMARY"] = str(summary)
+            run_env["PR_TITLE"] = "Edit readme"
+            run_env["PR_BODY"] = body
+            run_env["BASE_SHA"] = base
+            run_env["HEAD_SHA"] = head
+            run_env["SCOPE_MODE"] = "fail"
+            run_env["COMMENTS_MODE"] = "fail"
+            run_env.pop("REPO_GATES_CONFIG", None)
+            proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "house-rules.py")], cwd=repo, env=run_env, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("check 2 identity " + head, proc.stderr)
+            self.assertIn("rebase instead of merging the base in", proc.stderr)
+            table = summary.read_text(encoding="utf-8")
+            self.assertIn("| 2 | FAIL |", table)
+            self.assertIn(head, table)
+            for check_id in (3, 4, 5, 6, 7, 9, 10, 11, 12):
+                self.assertIn("| " + str(check_id) + " | PASS |", table, table)
+
 
 class TestC3(FixtureCase):
     def test_c3_good(self):
@@ -455,6 +551,57 @@ class TestC3(FixtureCase):
 
     def test_c3_md(self):
         self.check("check3_md.json", 3)
+
+    def test_c3_code(self):
+        data = load_fixture("check3_code.json")
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 3), data["expect"]["3"])
+        self.assertTrue(any("added code" in item and "src/main.rs:4" in item for item in reasons(findings, 3)))
+
+    def test_c3_code_suffixes(self):
+        module = load_house()
+        manifest = module.load_manifest()
+        suffixes = [item for item in manifest["comment_extensions"] if item != ".md"]
+        suffixes.extend([".yml", ".yaml", ".json", ".toml"])
+        for suffix in suffixes:
+            data = load_fixture("good_pr.json")
+            data["added"] = [{"path": "file" + suffix, "line_no": 2, "text": "value " + "\u2014"}]
+            data["files"] = ["file" + suffix]
+            _, findings = evaluate(data)
+            self.assertEqual(module.worst(findings, 3), "FAIL", suffix)
+            self.assertTrue(any("added code" in item for item in reasons(findings, 3)), suffix)
+
+    def test_c3_markdown_stays_warn(self):
+        module = load_house()
+        data = load_fixture("good_pr.json")
+        data["added"] = [{"path": "notes.md", "line_no": 2, "text": "value " + "\u2014"}]
+        _, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 3), "WARN")
+        self.assertTrue(any(item.startswith("em dash in added markdown ") for item in reasons(findings, 3)))
+        self.assertFalse(any("added code" in item for item in reasons(findings, 3)))
+
+    def test_c3_other_suffix_ignored(self):
+        module = load_house()
+        data = load_fixture("good_pr.json")
+        data["added"] = [{"path": "notes.txt", "line_no": 2, "text": "value " + "\u2014"}]
+        _, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 3), "PASS")
+
+    def test_c3_code_fails_when_markdown_off(self):
+        module = load_house()
+        manifest = copy.deepcopy(module.load_manifest())
+        for item in manifest["checks"]:
+            if item["id"] == 3:
+                item["md_added_severity"] = "off"
+        data = load_fixture("good_pr.json")
+        data["added"] = [
+            {"path": "a.py", "line_no": 1, "text": "x " + "\u2014"},
+            {"path": "a.md", "line_no": 1, "text": "y " + "\u2014"},
+        ]
+        ctx = module.Ctx(manifest, data["title"], data["body"], data["commits"], data["files"], data["added"], data["head_sha"], "", "", "")
+        findings = module.check_em_dash(ctx)
+        self.assertTrue(any(item.level == "FAIL" and "a.py:1" in item.reason for item in findings))
+        self.assertFalse(any("markdown" in item.reason for item in findings))
 
 
 class TestC4(FixtureCase):
@@ -533,6 +680,35 @@ class TestC4(FixtureCase):
             data["files"] = ["README.md"]
             _, findings = evaluate(data)
             self.assertEqual(module.worst(findings, 4), "PASS", rel + " " + " ".join(reasons(findings, 4)))
+            self.assertEqual(module.worst(findings, 11), "PASS", rel + " " + " ".join(reasons(findings, 11)))
+            self.assertIn("## Hardware claims\n- MEASURED: `uname -a`\n", raw)
+
+    def test_c4_without_hardware_section(self):
+        module = load_house()
+        data = load_fixture("good_pr.json")
+        self.assertIsNone(module.section_text(data["body"], "Hardware claims"))
+        _, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 4), "PASS")
+        self.assertEqual(module.worst(findings, 11), "PASS")
+
+    def test_c4_failure_prints_when_summary_set(self):
+        module = load_house()
+        body = align_self_check(load_fixture("good_pr.json")["body"], module.load_manifest())
+        body = body.replace("## Plan\n", "## Notes\n", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            env = os.environ.copy()
+            env["GITHUB_STEP_SUMMARY"] = str(summary)
+            env["PR_TITLE"] = "Edit readme"
+            env["PR_BODY"] = body
+            env["HEAD_SHA"] = "a" * 40
+            env.pop("BASE_SHA", None)
+            env.pop("REPO_GATES_CONFIG", None)
+            proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "house-rules.py")], env=env, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("check 4 pr_body body missing Plan section", proc.stderr)
+            self.assertIn("| 4 | FAIL |", summary.read_text(encoding="utf-8"))
 
 
 class TestC5(FixtureCase):
@@ -639,6 +815,257 @@ class TestC9(FixtureCase):
 
     def test_c9_email(self):
         self.check("check9_email.json", 9)
+
+
+class TestC10(FixtureCase):
+    def test_c10_good(self):
+        self.check("good_pr.json", 10)
+
+    def test_c10_signoff(self):
+        data = load_fixture("check10_signoff.json")
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 10), data["expect"]["10"])
+        self.assertTrue(any("title" in item for item in reasons(findings, 10)))
+
+    def test_c10_shapes_from_manifest(self):
+        module = load_house()
+        manifest = module.load_manifest()
+        self.assertGreaterEqual(len(manifest["signoff_shapes"]), 2)
+        data = load_fixture("good_pr.json")
+        for item in manifest["signoff_shapes"]:
+            sample = copy.deepcopy(data)
+            sample["title"] = "Edit " + module.signoff_sample(item)
+            _, findings = evaluate(sample)
+            self.assertEqual(module.worst(findings, 10), "FAIL", item)
+
+    def level_for(self, **updates):
+        module = load_house()
+        data = load_fixture("good_pr.json")
+        data.update(updates)
+        _, findings = evaluate(data)
+        return module, findings
+
+    def test_c10_body_commit_and_line(self):
+        word = "u" + "W" + "u"
+        module, findings = self.level_for(body=load_fixture("good_pr.json")["body"] + "\n" + word + "\n")
+        self.assertEqual(module.worst(findings, 10), "FAIL")
+        self.assertTrue(any("body" in item for item in reasons(findings, 10)))
+        data = load_fixture("good_pr.json")
+        data["commits"][0]["message"] = "ship " + word
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 10), "FAIL")
+        self.assertIn(data["commits"][0]["sha"], " ".join(reasons(findings, 10)))
+        data = load_fixture("good_pr.json")
+        data["added"] = [{"path": "src/main.rs", "line_no": 8, "text": "let label = \"" + word.lower() + "\";"}]
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 10), "FAIL")
+        self.assertTrue(any("src/main.rs:8" in item for item in reasons(findings, 10)))
+        data["added"] = [{"path": "src/main.rs", "line_no": 9, "text": "let label = \"" + word.upper() + "\";"}]
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 10), "FAIL")
+
+    def test_c10_word_boundary(self):
+        module = load_house()
+        word = "u" + "W" + "u"
+        for text in ("x" + word, word + "_tool", "prefix" + word + "suffix"):
+            data = load_fixture("good_pr.json")
+            data["title"] = text
+            _, findings = evaluate(data)
+            self.assertEqual(module.worst(findings, 10), "PASS", text)
+        data = load_fixture("good_pr.json")
+        data["title"] = "ok " + word + "!"
+        _, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 10), "FAIL")
+
+    def test_c10_repo_lines_do_not_match(self):
+        module = load_house()
+        patterns = module.compile_signoff(module.load_manifest())
+        self.assertGreaterEqual(len(patterns), 2)
+        for path in ROOT.rglob("*"):
+            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8")
+            for index, line in enumerate(text.splitlines(), 1):
+                for pattern in patterns:
+                    self.assertIsNone(pattern.search(line), str(path) + ":" + str(index))
+
+
+class TestC11(FixtureCase):
+    def test_c11_good(self):
+        self.check("good_pr.json", 11)
+
+    def test_c11_hardware(self):
+        data = load_fixture("check11_hardware.json")
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 11), data["expect"]["11"])
+        self.assertTrue(any("not MEASURED or UNVERIFIED" in item for item in reasons(findings, 11)))
+        self.assertEqual(module.worst(findings, 4), "PASS", reasons(findings, 4))
+
+    def test_c11_line_rules(self):
+        module = load_house()
+        good_lines = [
+            "- MEASURED: `uname -a`",
+            "- MEASURED: kernel `uname -a` on this box",
+            "- UNVERIFIED: no meter on the bench",
+            "",
+            "   ",
+        ]
+        bad_lines = [
+            "- MEASURED: uname -a",
+            "- UNVERIFIED:",
+            "MEASURED: `uname -a`",
+            "- guess",
+        ]
+        base = load_fixture("good_pr.json")["body"]
+        marker = "## Self-check (pr-review-gate)\n"
+        for line in good_lines:
+            data = load_fixture("good_pr.json")
+            data["body"] = base.replace(marker, "## Hardware claims\n" + line + "\n\n" + marker, 1)
+            _, findings = evaluate(data)
+            self.assertEqual(module.worst(findings, 11), "PASS", line)
+            self.assertEqual(module.worst(findings, 4), "PASS", line)
+        for line in bad_lines:
+            data = load_fixture("good_pr.json")
+            data["body"] = base.replace(marker, "## Hardware claims\n" + line + "\n\n" + marker, 1)
+            _, findings = evaluate(data)
+            self.assertEqual(module.worst(findings, 11), "FAIL", line)
+
+    def test_c11_commit_token(self):
+        module = load_house()
+        token = "UNVERIFIED"
+        data = load_fixture("good_pr.json")
+        data["commits"][0]["message"] = "result is " + token
+        _, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 11), "FAIL")
+        self.assertIn(data["commits"][0]["sha"], " ".join(reasons(findings, 11)))
+        data["commits"][0]["message"] = token.lower() + " locally"
+        _, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 11), "PASS")
+        data["commits"][0]["message"] = token + "_NOTE"
+        _, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 11), "PASS")
+
+
+class TestC12(FixtureCase):
+    def test_c12_good(self):
+        self.check("good_pr.json", 12)
+
+    def test_c12_user_defaults(self):
+        data = load_fixture("check12_user_defaults.json")
+        module, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 12), data["expect"]["12"])
+        self.assertTrue(any("src/setup.sh:2" in item for item in reasons(findings, 12)))
+
+    def test_c12_guard_off_allows_the_line(self):
+        module = load_house()
+        data = load_fixture("check12_user_defaults.json")
+        data["repo_config_text"] = json.dumps({"user_defaults_guard": False})
+        _, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 12), "PASS")
+        data.pop("repo_config_text")
+        _, findings = evaluate(data)
+        self.assertEqual(module.worst(findings, 12), "PASS")
+
+    def test_c12_patterns_and_paths(self):
+        module = load_house()
+        manifest = module.load_manifest()
+        self.assertGreaterEqual(len(manifest["user_default_patterns"]), 5)
+        samples = [
+            "use " + "default" + ".audio" + " here",
+            "wpctl" + " set-default" + " @DEFAULT_SINK@",
+            "pactl" + " set-default-sink" + " alsa_output",
+            "pactl" + " set-default-source" + " alsa_input",
+            "wpctl" + " set-volume" + " @DEFAULT_SINK@ 0.2",
+            "easyeffects" + " -l" + " night",
+            "easyeffects" + " --load-preset" + " night",
+            "-l" + " easyeffects" + " night",
+        ]
+        skipped = [
+            "wpctl status",
+            "pactl info",
+            "reset-volume 1",
+            "offset-volume 1",
+            "easyeffects --list",
+            "easyeffects --help",
+            "fn set_volume()",
+            "DEFAULT_AUDIO_SINK",
+            "default_audio",
+            "mydefault.audio",
+        ]
+        for text in samples:
+            self.assertTrue(module.user_default_hit(text, manifest), text)
+            data = load_fixture("check12_user_defaults.json")
+            data["mutations"] = []
+            data["added"] = [{"path": "src/setup.sh", "line_no": 3, "text": text}]
+            data["files"] = ["src/setup.sh"]
+            _, findings = evaluate(data)
+            self.assertEqual(module.worst(findings, 12), "FAIL", text)
+        for text in skipped:
+            self.assertFalse(module.user_default_hit(text, manifest), text)
+            data = load_fixture("check12_user_defaults.json")
+            data["mutations"] = []
+            data["added"] = [{"path": "src/setup.sh", "line_no": 3, "text": text}]
+            data["files"] = ["src/setup.sh"]
+            _, findings = evaluate(data)
+            self.assertEqual(module.worst(findings, 12), "PASS", text)
+        for path in ("tests/setup.sh", "crates/app/tests/setup.sh", "fixtures/setup.sh", "src/fixtures/setup.sh"):
+            data = load_fixture("check12_user_defaults.json")
+            data["mutations"] = []
+            data["added"] = [{"path": path, "line_no": 3, "text": samples[1]}]
+            data["files"] = [path]
+            _, findings = evaluate(data)
+            self.assertEqual(module.worst(findings, 12), "PASS", path)
+
+    def test_c12_repo_lines_do_not_match(self):
+        module = load_house()
+        manifest = module.load_manifest()
+        for path in ROOT.rglob("*"):
+            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            if module.defaults_path_skipped(rel):
+                continue
+            text = path.read_text(encoding="utf-8")
+            for index, line in enumerate(text.splitlines(), 1):
+                self.assertFalse(module.user_default_hit(line, manifest), rel + ":" + str(index) + " " + line)
+
+    def test_c12_base_guard_not_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo(tmp)
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            base = commit_as(repo, "Tim Sonner", EMAIL, "init")
+            config_dir = repo / ".github"
+            config_dir.mkdir()
+            (config_dir / "repo-gates.json").write_text(json.dumps({"user_defaults_guard": True}) + "\n", encoding="utf-8")
+            (repo / "README.md").write_text("hello\n" + "wpctl" + " set-default" + " @DEFAULT_SINK@\n", encoding="utf-8")
+            head = commit_as(repo, "Tim Sonner", EMAIL, "edit readme")
+            base_path = read_base_config(repo, base)
+            self.assertEqual(base_path, "")
+            base_run = run_checker(repo, base, head, base_path)
+            self.assertIn("| 12 | PASS |", base_run.stdout, base_run.stdout + base_run.stderr)
+            head_path = read_base_config(repo, head)
+            self.assertIn("true", Path(head_path).read_text(encoding="utf-8"))
+            head_run = run_checker(repo, base, head, head_path)
+            self.assertIn("| 12 | FAIL |", head_run.stdout, head_run.stdout + head_run.stderr)
+            self.assertIn("user default in README.md:", head_run.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo(tmp)
+            config_dir = repo / ".github"
+            config_dir.mkdir()
+            (config_dir / "repo-gates.json").write_text(json.dumps({"user_defaults_guard": True}) + "\n", encoding="utf-8")
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            base = commit_as(repo, "Tim Sonner", EMAIL, "init")
+            (config_dir / "repo-gates.json").write_text(json.dumps({"user_defaults_guard": False}) + "\n", encoding="utf-8")
+            (repo / "README.md").write_text("hello\n" + "wpctl" + " set-default" + " @DEFAULT_SINK@\n", encoding="utf-8")
+            head = commit_as(repo, "Tim Sonner", EMAIL, "edit readme")
+            base_path = read_base_config(repo, base)
+            self.assertIn("true", Path(base_path).read_text(encoding="utf-8"))
+            base_run = run_checker(repo, base, head, base_path)
+            self.assertIn("| 12 | FAIL |", base_run.stdout, base_run.stdout + base_run.stderr)
+            head_path = read_base_config(repo, head)
+            head_run = run_checker(repo, base, head, head_path)
+            self.assertIn("| 12 | PASS |", head_run.stdout, head_run.stdout + head_run.stderr)
 
 
 class TestManifestAndCli(unittest.TestCase):

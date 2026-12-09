@@ -218,8 +218,8 @@ class TestRulesIntegrity(unittest.TestCase):
         module = load_integrity()
         old = workspace_snapshot(module)
         trimmed = copy.deepcopy(old)
-        trimmed["fail_on_old"] = old["fail_on_old"].replace("{2, 3, 4, 5, 6, 7, 9}", "{2, 3, 4, 5, 6, 7}", 1)
-        self.assertTrue(any("removed fail-on-old id 9" in item for item in module.compare_snapshots(old, trimmed, "Risk: high\n", None)))
+        trimmed["fail_on_old"] = old["fail_on_old"].replace("{2, 3, 4, 5, 6, 7, 9, 10, 11, 12}", "{2, 3, 4, 5, 6, 7, 9, 10, 11}", 1)
+        self.assertTrue(any("removed fail-on-old id 12" in item for item in module.compare_snapshots(old, trimmed, "Risk: high\n", None)))
         unguarded = copy.deepcopy(old)
         unguarded["house"] = old["house"].replace("HOUSE_RULES_TEST", "HOUSE_RULES_OFF")
         self.assertTrue(any("HOUSE_RULES_TEST" in item for item in module.compare_snapshots(old, unguarded, "Risk: high\n", None)))
@@ -247,6 +247,21 @@ class TestRulesIntegrity(unittest.TestCase):
         signed["manifest"]["signed_off_allow_exact"] = "Other Person <other@users.noreply.github.com>"
         findings = module.compare_snapshots(old, signed, "Risk: high\n", None)
         self.assertEqual(findings, [])
+
+    def test_signoff_and_user_default_patterns(self):
+        module = load_integrity()
+        old = workspace_snapshot(module)
+        dropped_sign = copy.deepcopy(old)
+        dropped_sign["manifest"]["signoff_shapes"] = list(dropped_sign["manifest"]["signoff_shapes"])[:-1]
+        findings = module.compare_snapshots(old, dropped_sign, "Risk: high\n", None)
+        self.assertTrue(any("removed signoff shape" in item for item in findings))
+        dropped_audio = copy.deepcopy(old)
+        dropped_audio["manifest"]["user_default_patterns"] = list(dropped_audio["manifest"]["user_default_patterns"])[:-1]
+        findings = module.compare_snapshots(old, dropped_audio, "Risk: high\n", None)
+        self.assertTrue(any("removed user default pattern" in item for item in findings))
+        added = copy.deepcopy(old)
+        added["manifest"]["signoff_shapes"] = list(added["manifest"]["signoff_shapes"]) + [{"regex_parts": ["z", "z"]}]
+        self.assertEqual(module.compare_snapshots(old, added, "Risk: high\n", None), [])
 
     def test_pin_move_to_tagged_release(self):
         module = load_integrity()

@@ -131,6 +131,28 @@ def shape_key(item):
     return "".join(item.get("regex_parts", []))
 
 
+def joined_key(item):
+    if isinstance(item, str):
+        return item
+    chunks = []
+    for part in item.get("regex_parts") or []:
+        chunks.append(part)
+    for group in item.get("also_any") or []:
+        for part in group:
+            chunks.append(part)
+    if item.get("codepoint"):
+        chunks.append("U+" + str(item["codepoint"]))
+    return "".join(chunks)
+
+
+def removed_pattern_list(old_items, new_items):
+    new_keys = [joined_key(item) for item in new_items]
+    for item in old_items:
+        if joined_key(item) not in new_keys:
+            return True
+    return False
+
+
 def decorators(node):
     names = []
     for item in node.decorator_list:
@@ -267,6 +289,10 @@ def compare_snapshots(old, new, body, pin_checker=None):
             if entry not in new_shapes:
                 findings.append("removed token shape")
                 break
+        if removed_pattern_list(old_manifest.get("signoff_shapes", []), new_manifest.get("signoff_shapes", [])):
+            findings.append("removed signoff shape")
+        if removed_pattern_list(old_manifest.get("user_default_patterns", []), new_manifest.get("user_default_patterns", [])):
+            findings.append("removed user default pattern")
         old_identity = old_manifest.get("identity") or {}
         new_identity = new_manifest.get("identity") or {}
         for key in ("name", "email"):
